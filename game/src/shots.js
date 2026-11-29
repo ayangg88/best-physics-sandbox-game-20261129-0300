@@ -1,74 +1,68 @@
-// Deterministic screenshot scenes. Each shot builds a fixed scene from a
-// seed, then pre-simulates a fixed number of physics steps so the capture
-// shows the game mid-action, identically on every load.
-// ?shot=start|play|end|chaos&seed=1
-import { applyPreset, spawnToolBody, explode, burst, stepPendulum } from './world.js';
-import { makeBody } from './physics.js';
-import { stepWorld } from './physics.js';
-import { updateParticles } from './world.js';
-import { WORLD } from './config.js';
-import { mulberry32, pick } from './random.js';
+// Tumbleworks shots — seeded, pre-simulated, frozen scenes for the dossier
+// screenshots. Each shot builds a fresh world from the seed, runs a fixed
+// number of frames, places its balloons AFTER the sim (balloons float away
+// in ~4 s, so they must hang mid-air for the capture), then freezes.
 
-function simSteps(world, n, events) {
-  const dt = 1 / 60;
-  for (let i = 0; i < n; i++) {
-    for (let s = 0; s < WORLD.substeps; s++) stepWorld(world, dt / WORLD.substeps, events || null);
-    stepPendulum(world, dt);
-    updateParticles(world, dt);
-    world.time += dt;
-  }
+import { WORLD_W, WORLD_H, FLOOR_TOP } from './config.js';
+import { GameWorld } from './world.js';
+
+export const SHOT_NAMES = ['start', 'play', 'end', 'chaos'];
+
+function runFrames(world, n) {
+  for (let i = 0; i < n; i++) world.step();
 }
 
-export function applyShot(world, name, seed) {
-  const W = world.width, H = world.height;
-  const floorY = H - 2;
+export function buildShot(name, seed = 1) {
+  const world = new GameWorld(seed);
+  const W = WORLD_W;
+  const H = WORLD_H;
+
   if (name === 'start') {
-    // Tidy opening: pyramid + a few balls and balloons.
-    applyPreset(world, 'pyramid', seed);
-    spawnToolBody(world, 'ball', W * 0.2, 120);
-    spawnToolBody(world, 'bouncy', W * 0.24, 60);
-    spawnToolBody(world, 'balloon', W * 0.8, floorY - 120);
-    spawnToolBody(world, 'balloon', W * 0.86, floorY - 200);
-    simSteps(world, 45); // settle slightly
+    world.loadPreset('pyramid');
+    world.spawn('ball', W * 0.5 - 180, FLOOR_TOP - 120, 1);
+    world.spawn('ball', W * 0.5 + 190, FLOOR_TOP - 90, 0.85);
+    runFrames(world, 45);
+    world.spawn('balloon', W * 0.18, 150, 1);
+    world.spawn('balloon', W * 0.84, 110, 0.9);
   } else if (name === 'play') {
-    // Domino run mid-topple, plus a small tower being hit by a heavy ball.
-    applyPreset(world, 'domino', seed);
-    const rng = mulberry32(seed * 31 + 5);
-    const cx = W * 0.76;
+    world.loadPreset('dominoes');
+    // 3-row mini tower at 0.76W.
+    const size = 46;
+    const pitch = 44;
     for (let r = 0; r < 3; r++) {
       const n = 3 - r;
-      const y = floorY - 23 - r * 44;
+      const y = FLOOR_TOP - size / 2 - r * pitch;
       for (let i = 0; i < n; i++) {
-        const x = cx + (i - (n - 1) / 2) * 48;
-        world.bodies.push(makeBody({ x, y, shape: 'box', w: 46, h: 46, restitution: 0.12, friction: 0.7, color: pick(rng, ['#c98f4e', '#e07a5f', '#ffd166']), label: 'crate' }));
+        world.spawn('crate', W * 0.76 + (i - (n - 1) / 2) * pitch, y, 1);
       }
     }
-    const wreck = makeBody({ x: W * 0.52, y: floorY - 90, shape: 'circle', r: 30, restitution: 0.1, friction: 0.5, density: 6, color: '#3d405b', label: 'heavy' });
-    wreck.vx = 380;
-    world.bodies.push(wreck);
-    simSteps(world, 150); // 2.5 s: dominoes falling, wrecker incoming
-    // Balloons placed after the sim so they hang mid-air for the capture.
-    spawnToolBody(world, 'balloon', W * 0.3, 190);
-    spawnToolBody(world, 'balloon', W * 0.44, 130);
+    // Wrecker rolling in from 0.52W.
+    world.spawn('wrecker', W * 0.52, FLOOR_TOP - 30, 1, { vx: 380 });
+    runFrames(world, 150);
+    world.spawn('balloon', W * 0.3, 190, 1);
+    world.spawn('balloon', W * 0.44, 130, 0.9);
   } else if (name === 'end') {
-    // A bridge holding balls and crates — the payoff of building.
-    applyPreset(world, 'bridge', seed);
-    spawnToolBody(world, 'crate', W * 0.5, H - 260);
-    spawnToolBody(world, 'ball', W * 0.44, H - 300);
-    spawnToolBody(world, 'bouncy', W * 0.56, H - 320);
-    simSteps(world, 240); // 4 s: everything settles onto the bridge
-    burst(world, W * 0.5, H - 230, '#ffd166', 24, 200);
-    simSteps(world, 12);
-    spawnToolBody(world, 'balloon', W * 0.12, floorY - 160);
+    world.loadPreset('bridge');
+    const topY = H - 150;
+    world.spawn('crate', W * 0.5 - 140, topY - 70, 0.9);
+    world.spawn('ball', W * 0.5 + 40, topY - 80, 1);
+    world.spawn('superball', W * 0.5 + 150, topY - 60, 0.8);
+    runFrames(world, 240);
+    // Gold burst above the bridge, a few frames of flight, then freeze.
+    world.burst(W * 0.5, H - 230, 46, ['#ffd23f', '#ffe9b0', '#ffffff'], 300, 1.0, 4);
+    runFrames(world, 12);
+    world.spawn('balloon', W * 0.12, FLOOR_TOP - 160, 1);
   } else if (name === 'chaos') {
-    // Avalanche mid-fall + a bomb going off in the middle of it.
-    applyPreset(world, 'avalanche', seed);
-    simSteps(world, 55);
-    explode(world, W * 0.5, H * 0.45);
-    simSteps(world, 36); // 0.6 s of blast
+    world.loadPreset('avalanche');
+    runFrames(world, 55);
+    world.explode(W * 0.5, H * 0.45);
+    runFrames(world, 36);
   } else {
-    applyPreset(world, 'tower', seed);
-    simSteps(world, 60);
+    world.loadPreset('pyramid');
+    runFrames(world, 45);
   }
-  world.shake = 0;
+
+  world.frozen = true;
+  world.time = 0;
+  return world;
 }

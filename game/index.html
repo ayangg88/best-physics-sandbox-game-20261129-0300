@@ -1,72 +1,164 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
 <title>Tumbleworks — Physics Sandbox</title>
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #1d2b53; }
-  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
-  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-  #hud { position: fixed; inset: 0; pointer-events: none; font-family: ui-rounded, system-ui, -apple-system, "Segoe UI", sans-serif; color: #f4f1ff; }
-  #hud button, #hud input { pointer-events: auto; }
-  .hud-bar {
-    position: absolute; top: 0; left: 0; right: 0;
-    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
-    padding: 7px 10px;
-    background: linear-gradient(180deg, rgba(16,12,34,0.92), rgba(16,12,34,0.72));
-    border-bottom: 1px solid rgba(255,255,255,0.14);
-    backdrop-filter: blur(4px);
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    background: #17101f;
+    color: #f2eaf7;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    overflow: hidden;
   }
-  .brand { font-weight: 900; font-size: 19px; letter-spacing: 0.5px; margin-right: 6px; white-space: nowrap; }
-  .brand span { color: #ffd166; }
-  .tools, .presets { display: flex; gap: 4px; flex-wrap: wrap; }
-  .tool, .preset, .hbtn {
-    border: 1px solid rgba(255,255,255,0.22); background: rgba(255,255,255,0.08);
-    color: #f4f1ff; border-radius: 8px; cursor: pointer; font: inherit;
+  #toolbar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 5;
+    width: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    background: rgba(36, 26, 51, 0.93);
+    border-bottom: 1px solid #3d2b52;
   }
-  .tool { display: flex; align-items: center; gap: 4px; padding: 5px 7px; font-size: 12.5px; }
-  .tool .ico { font-size: 14px; }
-  .tool .key { opacity: 0.55; font-size: 10px; border: 1px solid rgba(255,255,255,0.3); border-radius: 3px; padding: 0 3px; }
-  .tool:hover, .preset:hover, .hbtn:hover { background: rgba(255,255,255,0.18); }
-  .tool.active { background: #ffd166; color: #241f3a; border-color: #ffd166; font-weight: 700; }
-  .tool.active .key { border-color: rgba(0,0,0,0.35); }
-  .preset { padding: 5px 9px; font-size: 12.5px; }
-  .hbtn { padding: 5px 9px; font-size: 12.5px; }
-  .hbtn.danger { border-color: rgba(239,71,111,0.6); color: #ffb3c2; }
-  .sep { width: 1px; align-self: stretch; background: rgba(255,255,255,0.18); margin: 2px 3px; }
-  .grav { display: flex; align-items: center; gap: 6px; font-size: 12.5px; white-space: nowrap; }
-  .grav input { width: 84px; accent-color: #ffd166; }
-  .hud-stats {
-    position: absolute; left: 10px; bottom: 10px;
-    display: flex; gap: 8px; align-items: center;
-    background: rgba(16,12,34,0.78); border: 1px solid rgba(255,255,255,0.14);
-    border-radius: 10px; padding: 6px 12px;
+  .brand {
+    font-weight: 800;
+    font-size: 20px;
+    letter-spacing: 1px;
+    color: #ffd23f;
+    margin-right: 6px;
+    white-space: nowrap;
   }
-  .stat { display: flex; flex-direction: column; align-items: center; line-height: 1.05; min-width: 44px; }
-  .stat b { font-size: 17px; }
-  .stat span { font-size: 10px; opacity: 0.65; text-transform: uppercase; letter-spacing: 0.4px; }
-  .chaos { display: flex; flex-direction: column; gap: 3px; font-size: 10px; letter-spacing: 0.6px; opacity: 0.9; }
-  .chaos .meter { width: 110px; height: 8px; background: rgba(255,255,255,0.15); border-radius: 4px; overflow: hidden; }
-  .chaos .meter div { height: 100%; width: 0%; background: #06d6a0; border-radius: 4px; transition: width 120ms; }
-  .hud-hint {
-    position: absolute; right: 10px; bottom: 10px;
-    background: rgba(16,12,34,0.72); border: 1px solid rgba(255,255,255,0.12);
-    border-radius: 8px; padding: 6px 10px; font-size: 12px; opacity: 0.92; max-width: 46%;
+  .brand span { color: #ff5d73; }
+  .group { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .group + .group { border-left: 1px solid #3d2b52; padding-left: 10px; }
+  button {
+    font: inherit;
+    font-size: 13px;
+    color: #f2eaf7;
+    background: #3a2b52;
+    border: 1px solid #57406e;
+    border-radius: 6px;
+    padding: 6px 9px;
+    cursor: pointer;
   }
-  .hud-toast {
-    position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%) scale(0.96);
-    background: rgba(16,12,34,0.9); border: 1px solid rgba(255,209,102,0.6); color: #ffe9a8;
-    padding: 10px 18px; border-radius: 12px; font-size: 15px; font-weight: 700;
-    opacity: 0; transition: opacity 160ms, transform 160ms; pointer-events: none;
+  button:hover { background: #4a3766; }
+  button.active {
+    background: #ffd23f;
+    color: #241a33;
+    border-color: #ffd23f;
+    font-weight: 700;
   }
-  .hud-toast.show { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  button.preset.active { background: #4ecdc4; border-color: #4ecdc4; color: #123; }
+  .tool .key {
+    display: inline-block;
+    min-width: 15px;
+    margin-right: 4px;
+    padding: 0 3px;
+    background: rgba(0,0,0,0.35);
+    border-radius: 3px;
+    font-size: 11px;
+    font-weight: 700;
+  }
+  button.active .key { background: rgba(0,0,0,0.2); }
+  .gravity label { font-size: 13px; color: #cdbfe0; white-space: nowrap; }
+  .gravity input[type="range"] { width: 110px; accent-color: #ffd23f; }
+  #stage {
+    position: relative;
+    width: 100%;
+    max-width: 1280px;
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 0;
+  }
+  canvas {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    cursor: crosshair;
+    touch-action: none;
+  }
+  #stats {
+    position: absolute;
+    left: 10px;
+    bottom: 10px;
+    display: flex;
+    gap: 14px;
+    align-items: center;
+    background: rgba(23, 16, 31, 0.78);
+    border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 13px;
+    color: #d8cde8;
+    backdrop-filter: blur(2px);
+  }
+  #stats b { color: #ffd23f; }
+  #stats .chaos { display: flex; align-items: center; gap: 6px; }
+  #stats .meter {
+    width: 90px;
+    height: 8px;
+    background: #3a2b52;
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  #chaosFill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, #4ecdc4, #ffd23f, #ff5d73);
+    transition: width 0.15s;
+  }
+  #hint {
+    position: absolute;
+    right: 10px;
+    bottom: 10px;
+    background: rgba(23, 16, 31, 0.78);
+    border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 12px;
+    color: #b9a8c9;
+  }
+  #toast {
+    position: absolute;
+    left: 50%;
+    top: 14px;
+    transform: translateX(-50%) translateY(-8px);
+    background: #ffd23f;
+    color: #241a33;
+    font-weight: 700;
+    font-size: 14px;
+    padding: 8px 16px;
+    border-radius: 999px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s, transform 0.2s;
+  }
+  #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  @media (max-width: 760px) {
+    #hint { display: none; }
+    #stats { font-size: 11px; gap: 8px; }
+  }
 </style>
 </head>
 <body>
-<canvas id="game" aria-label="Tumbleworks physics sandbox: drag pieces, fling them, build towers and bridges, and blow things up"></canvas>
-<p id="status" role="status" aria-live="polite"></p>
-<div id="hud"></div>
-<script type="module" src="./src/main.js"></script>
+  <div id="stage">
+    <canvas id="game" width="1280" height="480"></canvas>
+  </div>
+  <script type="module" src="./src/main.js"></script>
 </body>
 </html>

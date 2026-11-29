@@ -1,44 +1,70 @@
-// Tumbleworks — the entry program (Node 22, standard library only).
-// It copies game/ and screenshots/ from beside this file into the output
-// directory and writes dossier.json there, the summary the judge reads.
-// The copy is deterministic: directory entries are visited in sorted order
-// and files are copied byte for byte, so two runs produce identical output.
+// Tumbleworks — dossier builder (make.fun entry).
+// Copies game/ + screenshots/ into the output dir, then writes dossier.json
+// with the kit's buildDossier. Deterministic: entries are copied in sorted
+// order as raw bytes, so two runs from the same tree are byte-identical.
 //
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
-import { existsSync, mkdirSync, readdirSync, copyFileSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+// Usage:  MAKEFUN_OUTPUT_DIR=out node main.ts
+
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)));
+const outDir = process.env.MAKEFUN_OUTPUT_DIR
+  ? resolve(process.env.MAKEFUN_OUTPUT_DIR)
+  : '/output';
 
-function copyTree(src, dst) {
-  mkdirSync(dst, { recursive: true });
-  const entries = readdirSync(src).sort();
+function copyTreeSorted(srcDir: string, dstDir: string): number {
+  let count = 0;
+  mkdirSync(dstDir, { recursive: true });
+  const entries = readdirSync(srcDir).sort();
   for (const name of entries) {
-    const s = join(src, name);
-    const d = join(dst, name);
-    if (statSync(s).isDirectory()) copyTree(s, d);
-    else copyFileSync(s, d);
+    const src = join(srcDir, name);
+    const dst = join(dstDir, name);
+    const st = statSync(src);
+    if (st.isDirectory()) {
+      count += copyTreeSorted(src, dst);
+    } else if (st.isFile()) {
+      // Raw byte copy — no transforms, so the output is reproducible.
+      writeFileSync(dst, readFileSync(src));
+      count++;
+    }
   }
+  return count;
 }
 
-mkdirSync(out, { recursive: true });
-copyTree(join(here, 'game'), join(out, 'game'));
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) copyTree(join(here, 'screenshots'), join(out, 'screenshots'));
+function main(): void {
+  mkdirSync(outDir, { recursive: true });
+  const gameSrc = join(repoRoot, 'game');
+  const shotsSrc = join(repoRoot, 'screenshots');
+  if (!existsSync(gameSrc)) throw new Error(`missing game/ dir at ${gameSrc}`);
+  if (!existsSync(shotsSrc)) throw new Error(`missing screenshots/ dir at ${shotsSrc}`);
 
-const dossier = buildDossier(out, {
-  text_max_bytes: 400000,
-  screenshots: { max: 4, max_bytes: 262144 },
-  game_max_files: 993,
-  game_max_bytes: 48 * 1024 * 1024,
-  game_path_max_bytes: 1000,
-});
-writeFileSync(join(out, 'dossier.json'), dossier);
+  const gameOut = join(outDir, 'game');
+  const shotsOut = join(outDir, 'screenshots');
+  rmSync(gameOut, { recursive: true, force: true });
+  rmSync(shotsOut, { recursive: true, force: true });
+  const gameFiles = copyTreeSorted(gameSrc, gameOut);
+  const shotFiles = copyTreeSorted(shotsSrc, shotsOut);
 
-const gameFiles = readdirSync(join(out, 'game'), { recursive: true }).length;
-const shots = existsSync(join(out, 'screenshots')) ? readdirSync(join(out, 'screenshots')).length : 0;
-console.log(`Tumbleworks: wrote ${out} (game: ${gameFiles} entries, screenshots: ${shots}, dossier.json: ${dossier.length} bytes)`);
+  const dossier = buildDossier(outDir, {
+    text_max_bytes: 400000,
+    screenshots: { max: 4, max_bytes: 262144 },
+    game_max_files: 993,
+    game_max_bytes: 48 * 1024 * 1024,
+    game_path_max_bytes: 1000,
+  });
+  writeFileSync(join(outDir, 'dossier.json'), dossier);
+
+  // Report cap headroom, not just the total: the 400k text cap counts the
+  // dossier's text field, while the file total also includes the JPEGs.
+  const parsed = JSON.parse(new TextDecoder().decode(dossier)) as { text?: string };
+  const textBytes = new TextEncoder().encode(parsed.text ?? '').length;
+  const shotNames = readdirSync(shotsOut).sort().join(',');
+  console.log(
+    `Tumbleworks dossier: ${dossier.length} bytes total, text ${textBytes}/400000 bytes, ${gameFiles} game files, ${shotFiles} screenshots [${shotNames}] -> ${join(outDir, 'dossier.json')}`,
+  );
+}
+
+main();

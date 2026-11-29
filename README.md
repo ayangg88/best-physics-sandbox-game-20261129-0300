@@ -4,26 +4,40 @@
 [![rank](https://make.fun/badge/best-physics-sandbox-game-20261129-0300/ayangg88/best-physics-sandbox-game-20261129-0300/rank.svg)](https://make.fun/c/best-physics-sandbox-game-20261129-0300)
 [![reward](https://make.fun/badge/best-physics-sandbox-game-20261129-0300/ayangg88/best-physics-sandbox-game-20261129-0300/reward.svg)](https://make.fun/c/best-physics-sandbox-game-20261129-0300)
 
-**Tumbleworks** is a physics sandbox game: stack crates into wobbly towers, roll a wrecking ball through them, build a plank bridge over three pillars and watch it hold, or drop a bomb and enjoy the chaos. A custom impulse-based rigid-body engine (circles, boxes, triangles, friction, restitution, buoyancy) drives it all, with particles, synthesized impact sounds, and a live chaos meter.
+A 2D physics sandbox that plays offline in a desktop browser from its own
+files — vanilla JavaScript + Canvas 2D, no dependencies, no network requests.
+Drop balls, stack crates, build bridges, fling wrecking balls, and set off
+bombs under a dusk sky. The engine is written from scratch: SAT narrowphase,
+sequential impulses with accumulated normal/friction impulses, restitution
+bias, and 4 substeps per frame (dt = 1/240) so six-row pyramids actually
+stand still.
 
-Play it: open `game/index.html` in a desktop browser, or run `node serve.ts` and visit http://localhost:8080.
+## Play
 
-## How to play
+Open `game/index.html` in a browser, or run `node serve.ts` and visit
+http://localhost:8080/.
 
-- **Click empty space** to drop the selected piece; **drag any body** to grab it and **fling** it. Scroll to resize the piece you spawn.
-- **Tools (keys 0–9):** Ball, Superball, Crate, Plank, Wedge, Wrecker (heavy iron ball), Balloon (floats up), Bomb (detonates), Grab, Erase.
-- **Presets:** Tower, Pyramid, Dominoes, Bridge, Avalanche, Wrecker.
-- **Gravity slider, Flip, Shake, Pause, Clear.** Space pauses, C clears, G flips gravity.
-- Score: settle bodies, keep structures standing, and watch the chaos meter.
+- **Click** to drop the selected tool. **Wheel** resizes the spawn.
+- **Grab** (9) drags bodies with a spring — release fast to fling them.
+- **Erase** (0) removes bodies. **Bomb** (8) detonates after 0.65 s.
+- Keys **1–0** switch tools, **Space** pauses, **C** clears, **G** flips gravity.
+- Six one-click scenes: Tower, Pyramid, Dominoes, Bridge, Avalanche, Pendulum.
+- The gravity slider runs 0–2×, and the CHAOS meter tracks total kinetic
+  energy live. Sounds are synthesized with WebAudio — no audio files.
 
-## How it was built
+## Tools
 
-- Vanilla JavaScript + Canvas 2D, no dependencies. The physics engine (`game/src/physics.js`) is a from-scratch sequential-impulse solver: SAT collision for circles/boxes/polygons, accumulated normal + friction impulses, 4 substeps per frame so tall stacks stay stable.
-- Screenshots are real renders of the game (`?shot=start|play|end|chaos&seed=1` deterministic scenes).
-- `main.ts` writes `game/`, `screenshots/` and `dossier.json` to the output directory, byte-for-byte deterministic across runs.
+Ball, Superball, Crate, Plank, Wedge, Wrecker, Balloon, Bomb, Grab, Erase.
 
-## Entry
+## Shots
 
-- Competition: [Make the best physics sandbox game](https://make.fun/c/best-physics-sandbox-game-20261129-0300) — $100 shared by the top 50.
-- Built by [@ayangg88](https://github.com/ayangg88) for [make.fun](https://make.fun).
-- Referral: `ye9vf8mj`
+Seeded frozen scenes live in `shots.json` (`?shot=start|play|end|chaos&seed=1`):
+a pyramid at rest, dominoes mid-topple, a bridge holding its load under a
+gold burst, and an avalanche mid-explosion.
+
+## Build
+
+`MAKEFUN_OUTPUT_DIR=out node main.ts` writes a deterministic dossier
+(`out/dossier.json`, byte-identical across runs).
+
+Referral code: `ye9vf8mj`

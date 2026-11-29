@@ -1,116 +1,163 @@
-// Tumbleworks — bootstrap, game loop, resize, screenshot-shot mode.
-import { createWorld, applyPreset, clearDynamic, shakeAll, countSettled, stepPendulum } from './world.js';
-import { stepWorld } from './physics.js';
-import { updateParticles, burst } from './world.js';
-import { drawWorld } from './render.js';
-import { attachInput } from './input.js';
-import { createUI } from './ui.js';
-import { applyShot } from './shots.js';
-import { WORLD } from './config.js';
-import { initAudio, blip, boom } from './audio.js';
+// Tumbleworks entry point — wires world, renderer, HUD and input together.
+// `?shot=<name>&seed=1` renders a frozen pre-simulated scene (for the dossier
+// screenshots); without it, the game starts as an interactive pyramid sandbox.
 
-const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
+import { WORLD_W, WORLD_H, FRAME_DT, KIND } from './config.js';
+import { GameWorld } from './world.js';
+import { Renderer } from './render.js';
+import { Input } from './input.js';
+import { HUD } from './ui.js';
+import { Sfx } from './audio.js';
+import { buildShot, SHOT_NAMES } from './shots.js';
+
 const params = new URLSearchParams(location.search);
 const shotName = params.get('shot');
 const seed = parseInt(params.get('seed') || '1', 10) || 1;
 
-let W = 0, H = 0;
-let world = null;
-let inputState = null;
+const canvas = document.getElementById('game');
+canvas.width = WORLD_W;
+canvas.height = WORLD_H;
 
-function resize() {
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  W = window.innerWidth;
-  H = window.innerHeight;
-  canvas.width = Math.round(W * dpr);
-  canvas.height = Math.round(H * dpr);
-  canvas.style.width = `${W}px`;
-  canvas.style.height = `${H}px`;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  if (world) {
-    world.width = W;
-    world.height = H;
-    // Move the static bounds to the new edges.
+const sfx = new Sfx();
+let world;
+if (shotName && SHOT_NAMES.includes(shotName)) {
+  world = buildShot(shotName, seed);
+} else {
+  world = new GameWorld(seed);
+  world.loadPreset('pyramid');
+}
+world.sfx = sfx;
+
+const renderer = new Renderer(canvas, seed);
+const hud = new HUD({
+  onTool: () => {},
+  onPreset: (id) => {
+    world.loadPreset(id);
+  },
+  onGravity: (v) => {
+    world.gravityScale = v;
+  },
+  onFlip: () => {
+    world.gravityFlipped = !world.gravityFlipped;
+    sfx.flip();
+    hud.toast(world.gravityFlipped ? 'Gravity flipped!' : 'Gravity normal');
+  },
+  onShake: () => {
     for (const b of world.bodies) {
-      if (!b.isStatic) continue;
-      if (b.label === 'floor') { b.x = W / 2; b.y = H + 24; b.w = W + 400; }
+      if (b.dead || b.isStatic) continue;
+      b.vx += (Math.random() - 0.5) * 500;
+      b.vy -= Math.random() * 260;
+      b.angVel += (Math.random() - 0.5) * 8;
+      b.settled = false;
+      b.idleTime = 0;
     }
-  }
+    world.shakeMag = Math.max(world.shakeMag, 10);
+    hud.toast('Shake!');
+  },
+  onPause: () => {
+    world.paused = !world.paused;
+    hud.setPaused(world.paused);
+    hud.toast(world.paused ? 'Paused' : 'Playing');
+  },
+  onClear: () => {
+    world.clearDynamic();
+  },
+});
+
+const input = new Input(canvas, world, {
+  getTool: () => hud.tool,
+  setTool: (id) => hud.setTool(id),
+  onSpawn: () => {},
+  onPause: () => {
+    world.paused = !world.paused;
+    hud.setPaused(world.paused);
+  },
+  onClear: () => world.clearDynamic(),
+  onFlip: () => {
+    world.gravityFlipped = !world.gravityFlipped;
+    sfx.flip();
+    hud.toast(world.gravityFlipped ? 'Gravity flipped!' : 'Gravity normal');
+  },
+  setScale: () => {},
+});
+
+// First gesture unlocks audio.
+window.addEventListener('pointerdown', () => sfx.unlock(), { once: true });
+
+// Ghost preview shape for the current tool.
+function ghostFor(tool, scale) {
+  const k = KIND[tool];
+  if (!k) return null;
+  if (k.r) return { shape: 'circle', r: k.r * scale };
+  return { shape: 'box', w: k.w * scale, h: k.h * scale };
 }
 
-function handleEvents(events) {
-  for (const e of events) {
-    if (e.type === 'impact') {
-      burst(world, e.x, e.y, e.color, Math.min(8, Math.round(e.speed / 90)), Math.min(260, e.speed * 0.4));
-      blip(e.speed);
-    } else if (e.type === 'fell') {
-      world.toppled++;
-      burst(world, e.x, e.y, '#b9b4d6', 8, 140);
-    }
-  }
-}
+// Game loop: fixed 1/60 steps with an accumulator; FPS counted per second.
+let acc = 0;
+let last = performance.now();
+let frames = 0;
+let fps = 60;
+let fpsTime = last;
 
-function buildUI() {
-  return createUI(world, {
-    onPreset: (id) => {
-      applyPreset(world, id, (Math.random() * 1000) | 0);
-      document.getElementById('toast')?.classList.add('show');
-    },
-    onShake: () => shakeAll(world),
-    onClear: () => {
-      clearDynamic(world);
-      world.pendulum = null;
-    },
+function frame(now) {
+  const dtMs = Math.min(100, now - last);
+  last = now;
+  frames++;
+  if (now - fpsTime >= 1000) {
+    fps = (frames * 1000) / (now - fpsTime);
+    frames = 0;
+    fpsTime = now;
+  }
+  if (!world.frozen) {
+    acc += dtMs / 1000;
+    let n = 0;
+    while (acc >= FRAME_DT && n < 4) {
+      world.step();
+      acc -= FRAME_DT;
+      n++;
+    }
+    if (n === 4) acc = 0; // drop backlog after a hitch, never spiral
+    renderer.time += dtMs / 1000;
+  }
+  renderer.draw(world, {
+    dragBody: world.dragBody,
+    pointer: input.pointer,
+    ghost: hud.tool === 'grab' || hud.tool === 'erase' ? null : ghostFor(hud.tool, input.scale),
   });
-}
-
-function init() {
-  resize();
-  world = createWorld(W, H);
-  initAudio();
-  const ui = buildUI();
-  inputState = attachInput(canvas, world, ui);
-  window.__tumbleworks = { world, ui };
-
-  if (shotName) {
-    // Deterministic scene, pre-simulated, then frozen for the capture.
-    applyShot(world, shotName, seed);
-    world.paused = true;
-    document.title = `Tumbleworks — ${shotName}`;
-  } else {
-    applyPreset(world, 'tower', 7);
-  }
-
-  window.addEventListener('resize', resize);
-
-  let last = performance.now();
-  let acc = 0;
-  const STEP = 1 / 60;
-  function frame(now) {
-    requestAnimationFrame(frame);
-    const dt = Math.min(0.1, (now - last) / 1000);
-    last = now;
-    if (world.shake > 0) world.shake = Math.max(0, world.shake - dt * 26);
-    if (!world.paused) {
-      acc += dt * (world.slowmo ? 0.35 : 1);
-      let guard = 0;
-      while (acc >= STEP && guard < 4) {
-        acc -= STEP;
-        guard++;
-        const events = [];
-        for (let s = 0; s < WORLD.substeps; s++) stepWorld(world, STEP / WORLD.substeps, events);
-        stepPendulum(world, STEP);
-        updateParticles(world, STEP);
-        world.time += STEP;
-        handleEvents(events);
-      }
-      if (guard >= 4) acc = 0;
-    }
-    drawWorld(ctx, world, { drag: world.drag, ghost: inputState.ghost });
-    ui.update();
-  }
+  hud.updateStats({
+    bodies: world.bodyCount(),
+    settled: world.settledCount(),
+    spawned: world.spawned,
+    fell: world.fellOff,
+    chaos: world.chaos,
+    fps,
+  });
   requestAnimationFrame(frame);
 }
+requestAnimationFrame(frame);
 
-init();
+// Test/debug handle (used by the local Playwright checks, not by the game).
+window.TUMBLEWORKS = {
+  world,
+  hud,
+  input,
+  version: 'tumbleworks-repair-1',
+  stepFrames(n) {
+    for (let i = 0; i < n; i++) world.step();
+  },
+  pyramidReport() {
+    const crates = world.bodies.filter((b) => !b.dead && !b.isStatic && b.kind === 'crate');
+    const angles = crates.map((b) => Math.abs(b.angle));
+    const moving = crates.filter((b) => Math.sqrt(b.speedSq()) > 8 || Math.abs(b.angVel) > 0.2).length;
+    return {
+      crates: crates.length,
+      maxAngle: angles.length ? Math.max(...angles) : 0,
+      tilted: angles.filter((a) => a > 0.1).length,
+      moving,
+    };
+  },
+  bridgeReport() {
+    const planks = world.bodies.filter((b) => !b.dead && !b.isStatic && b.kind === 'plank');
+    return planks.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y), angle: +p.angle.toFixed(3) }));
+  },
+};

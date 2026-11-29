@@ -1,341 +1,363 @@
-// Tumbleworks physics — a small impulse-based rigid-body engine written
-// from scratch. Bodies are circles, boxes or convex polygons. Collisions use
-// SAT narrowphase; the solver runs sequential impulses with restitution,
-// Coulomb friction and positional correction. Deterministic for a fixed call
-// sequence: no Math.random, no Date, no wall-clock input inside the step.
-import { WORLD } from './config.js';
+// Tumbleworks physics — a small deterministic impulse engine written from scratch.
+// Bodies: circle / box / triangle (convex polygon). Solver: sequential impulses
+// with ACCUMULATED normal + friction impulses, restitution as a bias captured
+// at contact time, and one positional-correction pass (slop 0.5, percent 0.6).
+// The world steps it in 4 substeps of dt = 1/240 — that is what keeps tall
+// stacks standing. No dependencies, no Math.random in here.
+
+import { GRAVITY, RESTITUTION_MIN_SPEED } from './config.js';
 
 let NEXT_ID = 1;
 
-function polyArea(verts) {
+// ---------------------------------------------------------------------------
+// Bodies
+// ---------------------------------------------------------------------------
+
+export class Body {
+  constructor(shape, opts = {}) {
+    this.id = NEXT_ID++;
+    this.shape = shape; // 'circle' | 'box' | 'poly'
+    this.kind = opts.kind || 'crate';
+    this.x = opts.x || 0;
+    this.y = opts.y || 0;
+    this.angle = opts.angle || 0;
+    this.vx = opts.vx || 0;
+    this.vy = opts.vy || 0;
+    this.angVel = opts.angVel || 0;
+    this.restitution = opts.restitution ?? 0.2;
+    this.friction = opts.friction ?? 0.5;
+    this.density = opts.density ?? 1;
+    this.color = opts.color || '#888888';
+    this.isStatic = !!opts.isStatic;
+    this.isBalloon = !!opts.isBalloon;
+    this.isBomb = !!opts.isBomb;
+    this.bombTimer = opts.isBomb ? 0 : -1; // ms since spawn, -1 = not a bomb
+    this.exploded = false;
+    this.idleTime = 0; // seconds spent nearly still (for the settled count)
+    this.settled = false;
+    this.dead = false;
+    this.userData = opts.userData || null;
+
+    if (shape === 'circle') {
+      this.r = opts.r || 10;
+      this.area = Math.PI * this.r * this.r;
+    } else if (shape === 'box') {
+      this.w = opts.w || 40;
+      this.h = opts.h || 40;
+      this.area = this.w * this.h;
+      this.verts = boxVerts(this.w, this.h);
+    } else {
+      // poly: verts are [x, y] pairs in local space, wound CCW.
+      this.verts = (opts.verts || [[0, -20], [20, 20], [-20, 20]]).map((v) => [v[0], v[1]]);
+      this.area = Math.abs(polygonArea(this.verts));
+    }
+
+    if (this.isStatic) {
+      this.mass = Infinity;
+      this.invMass = 0;
+      this.inertia = Infinity;
+      this.invInertia = 0;
+    } else {
+      this.mass = Math.max(this.area * this.density * 0.001, 0.001);
+      this.invMass = 1 / this.mass;
+      this.inertia = polygonInertia(this) * this.mass;
+      this.invInertia = this.inertia > 0 ? 1 / this.inertia : 0;
+    }
+  }
+
+  // World-space vertices (poly/box only).
+  worldVerts() {
+    const c = Math.cos(this.angle);
+    const s = Math.sin(this.angle);
+    return this.verts.map(([lx, ly]) => [this.x + lx * c - ly * s, this.y + lx * s + ly * c]);
+  }
+
+  // World-space outward edge normals for SAT.
+  axes() {
+    const wv = this.worldVerts();
+    const out = [];
+    for (let i = 0; i < wv.length; i++) {
+      const a = wv[i];
+      const b = wv[(i + 1) % wv.length];
+      const ex = b[0] - a[0];
+      const ey = b[1] - a[1];
+      const len = Math.hypot(ex, ey) || 1;
+      out.push([-ey / len, ex / len]); // outward for CCW winding
+    }
+    return out;
+  }
+
+  speedSq() {
+    return this.vx * this.vx + this.vy * this.vy;
+  }
+}
+
+function boxVerts(w, h) {
+  const hw = w / 2;
+  const hh = h / 2;
+  return [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]];
+}
+
+export function polygonArea(verts) {
   let a = 0;
   for (let i = 0; i < verts.length; i++) {
     const p = verts[i];
     const q = verts[(i + 1) % verts.length];
-    a += p.x * q.y - q.x * p.y;
+    a += p[0] * q[1] - q[0] * p[1];
   }
   return a / 2;
 }
 
-function polyInertia(verts, mass) {
-  // Moment of inertia of a polygon about its centroid, parallel-axis form.
+// Second moment of area about the centroid for a convex polygon, via the
+// cross-product formula. Circles/boxes use their closed forms instead.
+export function polygonInertia(body) {
+  if (body.shape === 'circle') return 0.5 * body.r * body.r;
+  if (body.shape === 'box') return (body.w * body.w + body.h * body.h) / 12;
   let num = 0;
   let den = 0;
-  for (let i = 0; i < verts.length; i++) {
-    const p = verts[i];
-    const q = verts[(i + 1) % verts.length];
-    const cross = Math.abs(p.x * q.y - q.x * p.y);
-    num += cross * (p.x * p.x + p.x * q.x + q.x * q.x + p.y * p.y + p.y * q.y + q.y * q.y);
+  const v = body.verts;
+  for (let i = 0; i < v.length; i++) {
+    const p = v[i];
+    const q = v[(i + 1) % v.length];
+    const cross = Math.abs(p[0] * q[1] - q[0] * p[1]);
+    num += cross * (p[0] * p[0] + p[0] * q[0] + q[0] * q[0] + p[1] * p[1] + p[1] * q[1] + q[1] * q[1]);
     den += cross;
   }
-  return den === 0 ? mass * 100 : (mass / 6) * (num / den);
+  return den > 0 ? num / (6 * den) : 1;
 }
 
-export function makeBody(opts) {
-  const b = {
-    id: NEXT_ID++,
-    x: opts.x, y: opts.y,
-    vx: opts.vx || 0, vy: opts.vy || 0,
-    angle: opts.angle || 0, angVel: opts.angVel || 0,
-    shape: opts.shape, // 'circle' | 'box' | 'poly'
-    r: opts.r || 0,
-    w: opts.w || 0, h: opts.h || 0,
-    verts: null, // local-space vertices for box/poly
-    restitution: opts.restitution ?? 0.3,
-    friction: opts.friction ?? 0.5,
-    density: opts.density ?? 1,
-    color: opts.color || '#ffd166',
-    label: opts.label || '',
-    isStatic: !!opts.isStatic,
-    isBalloon: !!opts.isBalloon,
-    isBomb: !!opts.isBomb,
-    dead: false,
-    sleepTimer: 0,
-    dozing: false,
-  };
-  if (b.shape === 'box') {
-    const hw = b.w / 2, hh = b.h / 2;
-    b.verts = [
-      { x: -hw, y: -hh }, { x: hw, y: -hh },
-      { x: hw, y: hh }, { x: -hw, y: hh },
-    ];
-  } else if (b.shape === 'poly') {
-    // Equilateral triangle pointing up, circumradius r.
-    const r = b.r;
-    b.verts = [
-      { x: 0, y: -r },
-      { x: r * 0.866, y: r * 0.5 },
-      { x: -r * 0.866, y: r * 0.5 },
-    ];
+// ---------------------------------------------------------------------------
+// Factories
+// ---------------------------------------------------------------------------
+
+export function makeCircle(x, y, r, opts = {}) {
+  return new Body('circle', { ...opts, x, y, r });
+}
+
+export function makeBox(x, y, w, h, opts = {}) {
+  return new Body('box', { ...opts, x, y, w, h });
+}
+
+export function makeTriangle(x, y, r, opts = {}) {
+  // Wedge: apex up, base down.
+  const verts = [[0, -r], [r * 0.95, r * 0.8], [-r * 0.95, r * 0.8]];
+  return new Body('poly', { ...opts, x, y, verts });
+}
+
+export function makeStaticBox(x, y, w, h, opts = {}) {
+  return new Body('box', { ...opts, x, y, w, h, isStatic: true });
+}
+
+// ---------------------------------------------------------------------------
+// Contacts
+// ---------------------------------------------------------------------------
+
+function cross2(ax, ay, bx, by) {
+  return ax * by - ay * bx;
+}
+
+// Is point p (world) inside convex polygon with world verts wv?
+// Uses cross(edge, point - edgeStart) >= 0 for every CCW edge.
+function pointInPoly(px, py, wv) {
+  for (let i = 0; i < wv.length; i++) {
+    const a = wv[i];
+    const b = wv[(i + 1) % wv.length];
+    if (cross2(b[0] - a[0], b[1] - a[1], px - a[0], py - a[1]) < 0) return false;
   }
-  let mass;
-  let inertia;
-  if (b.shape === 'circle') {
-    mass = Math.PI * b.r * b.r * b.density;
-    inertia = 0.5 * mass * b.r * b.r;
-  } else {
-    const area = Math.abs(polyArea(b.verts));
-    mass = area * b.density;
-    inertia = polyInertia(b.verts, mass);
-  }
-  // Scale mass down so the impulses stay in a friendly numeric range.
-  const scale = 0.001;
-  b.mass = mass * scale;
-  b.invMass = b.isStatic ? 0 : 1 / b.mass;
-  b.inertia = inertia * scale;
-  b.invI = b.isStatic || b.inertia === 0 ? 0 : 1 / b.inertia;
-  return b;
+  return true;
 }
 
-export function worldVerts(b) {
-  const c = Math.cos(b.angle), s = Math.sin(b.angle);
-  return b.verts.map((v) => ({ x: b.x + v.x * c - v.y * s, y: b.y + v.x * s + v.y * c }));
-}
-
-function axesOf(verts) {
-  const axes = [];
-  for (let i = 0; i < verts.length; i++) {
-    const p = verts[i];
-    const q = verts[(i + 1) % verts.length];
-    const ex = q.x - p.x, ey = q.y - p.y;
+// Distance from a point to the nearest edge of a convex polygon (point inside).
+function depthInsidePoly(px, py, wv) {
+  let best = Infinity;
+  for (let i = 0; i < wv.length; i++) {
+    const a = wv[i];
+    const b = wv[(i + 1) % wv.length];
+    const ex = b[0] - a[0];
+    const ey = b[1] - a[1];
     const len = Math.hypot(ex, ey) || 1;
-    axes.push({ x: -ey / len, y: ex / len });
+    // Signed distance to the edge line (positive inside for CCW).
+    const d = cross2(ex / len, ey / len, px - a[0], py - a[1]);
+    if (d < best) best = d;
   }
-  return axes;
+  return best;
 }
 
-function project(verts, ax) {
-  let lo = Infinity, hi = -Infinity;
-  for (const v of verts) {
-    const d = v.x * ax.x + v.y * ax.y;
+function closestOnSegment(px, py, ax, ay, bx, by) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy || 1;
+  let t = ((px - ax) * dx + (py - ay) * dy) / lenSq;
+  t = Math.max(0, Math.min(1, t));
+  return [ax + dx * t, ay + dy * t];
+}
+
+function projectPoly(wv, ax, ay) {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const [x, y] of wv) {
+    const d = x * ax + y * ay;
     if (d < lo) lo = d;
     if (d > hi) hi = d;
   }
-  return { lo, hi };
+  return [lo, hi];
 }
 
-// --- contact generation ---------------------------------------------------
+// One contact point. Normal points from A toward B.
+function contact(a, b, px, py, nx, ny, pen) {
+  return {
+    a, b, px, py, nx, ny, pen,
+    accN: 0, accT: 0, bias: 0, kn: 0, kt: 0,
+    rAx: 0, rAy: 0, rBx: 0, rBy: 0,
+    friction: Math.min(a.friction, b.friction),
+    restitution: Math.max(a.restitution, b.restitution),
+  };
+}
 
-function circleCircle(a, b) {
-  const dx = b.x - a.x, dy = b.y - a.y;
+function collideCircleCircle(a, b, out) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
   const dist = Math.hypot(dx, dy);
-  const rSum = a.r + b.r;
-  if (dist >= rSum || dist === 0) {
-    if (dist !== 0) return null;
-    return [{ px: a.x, py: a.y, nx: 1, ny: 0, pen: rSum }];
-  }
-  return [{ px: a.x + (dx / dist) * a.r, py: a.y + (dy / dist) * a.r, nx: dx / dist, ny: dy / dist, pen: rSum - dist }];
+  const sum = a.r + b.r;
+  if (dist >= sum) return;
+  const nx = dist > 0.001 ? dx / dist : 1;
+  const ny = dist > 0.001 ? dy / dist : 0;
+  const pen = sum - dist;
+  const px = a.x + nx * (a.r - pen / 2);
+  const py = a.y + ny * (a.r - pen / 2);
+  out.push(contact(a, b, px, py, nx, ny, pen));
 }
 
-function circlePoly(circle, poly, flip) {
-  const verts = worldVerts(poly);
-  // Closest point on the polygon boundary to the circle centre.
-  let best = null;
-  let bestD2 = Infinity;
-  for (let i = 0; i < verts.length; i++) {
-    const p = verts[i];
-    const q = verts[(i + 1) % verts.length];
-    const ex = q.x - p.x, ey = q.y - p.y;
-    const len2 = ex * ex + ey * ey || 1;
-    let t = ((circle.x - p.x) * ex + (circle.y - p.y) * ey) / len2;
-    t = Math.max(0, Math.min(1, t));
-    const cx = p.x + ex * t, cy = p.y + ey * t;
-    const d2 = (circle.x - cx) ** 2 + (circle.y - cy) ** 2;
-    if (d2 < bestD2) { bestD2 = d2; best = { x: cx, y: cy }; }
-  }
-  // Is the centre inside the polygon?
-  let inside = true;
-  let minPen = Infinity;
+function collideCirclePoly(circle, poly, out, circleIsA) {
+  const wv = poly.worldVerts();
+  const axes = poly.axes();
+  // SAT: poly face axes + axis from poly centre to circle centre.
+  let minOverlap = Infinity;
   let minAxis = null;
-  for (const ax of axesOf(verts)) {
-    const pr = project(verts, ax);
-    const c = circle.x * ax.x + circle.y * ax.y;
-    if (c < pr.lo || c > pr.hi) { inside = false; break; }
-    const pen = Math.min(c - pr.lo, pr.hi - c);
-    if (pen < minPen) { minPen = pen; minAxis = ax; }
+  const allAxes = [...axes];
+  const dxc = circle.x - poly.x;
+  const dyc = circle.y - poly.y;
+  const dc = Math.hypot(dxc, dyc) || 1;
+  allAxes.push([dxc / dc, dyc / dc]);
+  for (const [ax, ay] of allAxes) {
+    const [lo, hi] = projectPoly(wv, ax, ay);
+    const c = circle.x * ax + circle.y * ay;
+    const overlap = Math.min(hi, c + circle.r) - Math.max(lo, c - circle.r);
+    if (overlap <= 0) return;
+    if (overlap < minOverlap) {
+      minOverlap = overlap;
+      minAxis = [ax, ay];
+    }
   }
-  if (inside) {
-    // Push the circle out along the shallowest axis.
-    const sgn = (circle.x - poly.x) * minAxis.x + (circle.y - poly.y) * minAxis.y >= 0 ? 1 : -1;
-    const nx = minAxis.x * sgn, ny = minAxis.y * sgn;
-    return [{ px: circle.x - nx * circle.r, py: circle.y - ny * circle.r, nx, ny, pen: minPen + circle.r }];
+  // Contact point: closest point on the polygon to the circle centre.
+  let bestPt = null;
+  let bestDist = Infinity;
+  if (pointInPoly(circle.x, circle.y, wv)) {
+    // Centre inside: push out along the min axis from the nearest edge.
+    let edgePt = null;
+    let edgeBest = Infinity;
+    for (let i = 0; i < wv.length; i++) {
+      const p = closestOnSegment(circle.x, circle.y, wv[i][0], wv[i][1], wv[(i + 1) % wv.length][0], wv[(i + 1) % wv.length][1]);
+      const d = Math.hypot(circle.x - p[0], circle.y - p[1]);
+      if (d < edgeBest) {
+        edgeBest = d;
+        edgePt = p;
+      }
+    }
+    bestPt = edgePt;
+    bestDist = edgeBest;
+  } else {
+    for (let i = 0; i < wv.length; i++) {
+      const p = closestOnSegment(circle.x, circle.y, wv[i][0], wv[i][1], wv[(i + 1) % wv.length][0], wv[(i + 1) % wv.length][1]);
+      const d = Math.hypot(circle.x - p[0], circle.y - p[1]);
+      if (d < bestDist) {
+        bestDist = d;
+        bestPt = p;
+      }
+    }
   }
-  const dist = Math.sqrt(bestD2);
-  if (dist >= circle.r) return null;
-  const nx = dist === 0 ? 0 : (circle.x - best.x) / dist;
-  const ny = dist === 0 ? -1 : (circle.y - best.y) / dist;
-  const out = { px: best.x, py: best.y, nx, ny, pen: circle.r - dist };
-  return flip ? [{ ...out, nx: -nx, ny: -ny }] : [out];
+  // Normal: from poly toward circle.
+  let nx = circle.x - bestPt[0];
+  let ny = circle.y - bestPt[1];
+  const nl = Math.hypot(nx, ny);
+  if (nl < 0.001) {
+    nx = minAxis[0];
+    ny = minAxis[1];
+  } else {
+    nx /= nl;
+    ny /= nl;
+  }
+  const pen = circle.r - bestDist + (pointInPoly(circle.x, circle.y, wv) ? bestDist * 2 : 0);
+  const c = circleIsA
+    ? contact(circle, poly, bestPt[0], bestPt[1], -nx, -ny, Math.max(pen, 0.5))
+    : contact(poly, circle, bestPt[0], bestPt[1], nx, ny, Math.max(pen, 0.5));
+  out.push(c);
 }
 
-function polyPoly(a, b) {
-  const va = worldVerts(a);
-  const vb = worldVerts(b);
-  const axes = [...axesOf(va), ...axesOf(vb)];
-  let minPen = Infinity;
+function collidePolyPoly(a, b, out) {
+  const av = a.worldVerts();
+  const bv = b.worldVerts();
+  const axes = [...a.axes(), ...b.axes()];
+  let minOverlap = Infinity;
   let minAxis = null;
-  for (const ax of axes) {
-    const pa = project(va, ax);
-    const pb = project(vb, ax);
-    const overlap = Math.min(pa.hi, pb.hi) - Math.max(pa.lo, pb.lo);
-    if (overlap <= 0) return null;
-    if (overlap < minPen) { minPen = overlap; minAxis = ax; }
+  for (const [ax, ay] of axes) {
+    const [alo, ahi] = projectPoly(av, ax, ay);
+    const [blo, bhi] = projectPoly(bv, ax, ay);
+    const overlap = Math.min(ahi, bhi) - Math.max(alo, blo);
+    if (overlap <= 0) return;
+    if (overlap < minOverlap) {
+      minOverlap = overlap;
+      minAxis = [ax, ay];
+    }
   }
-  // Normal should point from A to B.
-  const dx = b.x - a.x, dy = b.y - a.y;
-  if (dx * minAxis.x + dy * minAxis.y < 0) minAxis = { x: -minAxis.x, y: -minAxis.y };
-  // Contacts: vertices of each body inside the other (up to 2, deepest first).
-  // With our clockwise winding (screen coords, y down) a point is inside when
-  // cross(edge, point - p) >= 0 on every edge; depth is the smallest such
-  // cross divided by the edge length.
-  const inside = (p, verts) => {
-    for (let i = 0; i < verts.length; i++) {
-      const q = verts[i];
-      const r = verts[(i + 1) % verts.length];
-      const ex = r.x - q.x, ey = r.y - q.y;
-      if (ex * (p.y - q.y) - ey * (p.x - q.x) < -0.01) return false;
-    }
-    return true;
-  };
-  const depthOf = (p, verts) => {
-    let d = Infinity;
-    for (let i = 0; i < verts.length; i++) {
-      const q = verts[i];
-      const r = verts[(i + 1) % verts.length];
-      const ex = r.x - q.x, ey = r.y - q.y;
-      const len = Math.hypot(ex, ey) || 1;
-      const dd = (ex * (p.y - q.y) - ey * (p.x - q.x)) / len;
-      if (dd < d) d = dd;
-    }
-    return d;
-  };
-  const contacts = [];
-  for (const v of vb) if (inside(v, va)) contacts.push({ p: v, d: depthOf(v, va) });
-  for (const v of va) if (inside(v, vb)) contacts.push({ p: v, d: depthOf(v, vb) });
-  contacts.sort((p, q) => p.d - q.d);
-  const chosen = contacts.slice(0, 2);
+  // Normal must point from A toward B.
+  const dcx = b.x - a.x;
+  const dcy = b.y - a.y;
+  if (dcx * minAxis[0] + dcy * minAxis[1] < 0) {
+    minAxis = [-minAxis[0], -minAxis[1]];
+  }
+  // Contact points: vertices of one poly inside the other, deepest first.
+  const candidates = [];
+  for (const [x, y] of av) {
+    if (pointInPoly(x, y, bv)) candidates.push({ x, y, depth: depthInsidePoly(x, y, bv) });
+  }
+  for (const [x, y] of bv) {
+    if (pointInPoly(x, y, av)) candidates.push({ x, y, depth: depthInsidePoly(x, y, av) });
+  }
+  candidates.sort((p, q) => q.depth - p.depth);
+  const chosen = candidates.slice(0, 2);
   if (chosen.length === 0) {
-    // Fallback: midpoint of the two centres projected onto the axis.
-    const px = (a.x + b.x) / 2, py = (a.y + b.y) / 2;
-    return [{ px, py, nx: minAxis.x, ny: minAxis.y, pen: minPen }];
-  }
-  return chosen.map((c) => ({
-    px: c.p.x, py: c.p.y, nx: minAxis.x, ny: minAxis.y, pen: minPen,
-  }));
-}
-
-function collide(a, b) {
-  if (a.shape === 'circle' && b.shape === 'circle') return circleCircle(a, b);
-  if (a.shape === 'circle') return circlePoly(a, b, true); // flip: normal must run a -> b
-  if (b.shape === 'circle') return circlePoly(b, a, false); // already points a(poly) -> b(circle)
-  return polyPoly(a, b);
-}
-
-// --- solver -----------------------------------------------------------------
-
-function applyImpulse(body, ix, iy, px, py) {
-  if (body.invMass === 0) return;
-  body.vx += ix * body.invMass;
-  body.vy += iy * body.invMass;
-  const rx = px - body.x, ry = py - body.y;
-  body.angVel += body.invI * (rx * iy - ry * ix);
-}
-
-function solveContact(a, b, c, dt) {
-  const rxA = c.px - a.x, ryA = c.py - a.y;
-  const rxB = c.px - b.x, ryB = c.py - b.y;
-  const vaX = a.vx - a.angVel * ryA, vaY = a.vy + a.angVel * rxA;
-  const vbX = b.vx - b.angVel * ryB, vbY = b.vy + b.angVel * rxB;
-  const rvX = vbX - vaX, rvY = vbY - vaY;
-  const vn = rvX * c.nx + rvY * c.ny;
-  const kn =
-    a.invMass + b.invMass +
-    a.invI * (rxA * c.ny - ryA * c.nx) ** 2 +
-    b.invI * (rxB * c.ny - ryB * c.nx) ** 2;
-  if (kn === 0) return;
-  // Normal impulse, accumulated across iterations and never negative: a
-  // contact may push bodies apart but never pull them together. The
-  // restitution bias (c.bias) applies only on the first solve of the step.
-  const bias = c.biasUsed ? 0 : (c.bias || 0);
-  c.biasUsed = true;
-  const jnRaw = (bias - vn) / kn;
-  const accN = Math.max(0, (c.accN || 0) + jnRaw);
-  const jn = accN - (c.accN || 0);
-  c.accN = accN;
-  const ix = jn * c.nx, iy = jn * c.ny;
-  applyImpulse(a, -ix, -iy, c.px, c.py);
-  applyImpulse(b, ix, iy, c.px, c.py);
-  // Friction, accumulated and clamped by Coulomb's law against the total
-  // normal impulse so far — never more than mu * accN in total.
-  const tx = -c.ny, ty = c.nx;
-  const rv2X = (b.vx - b.angVel * ryB) - (a.vx - a.angVel * ryA);
-  const rv2Y = (b.vy + b.angVel * rxB) - (a.vy + a.angVel * rxA);
-  const vt = rv2X * tx + rv2Y * ty;
-  const kt =
-    a.invMass + b.invMass +
-    a.invI * (rxA * ty - ryA * tx) ** 2 +
-    b.invI * (rxB * ty - ryB * tx) ** 2;
-  if (kt === 0) return;
-  const mu = Math.sqrt(a.friction * b.friction);
-  const jtRaw = -vt / kt;
-  const accT = Math.max(-mu * accN, Math.min(mu * accN, (c.accT || 0) + jtRaw));
-  const jt = accT - (c.accT || 0);
-  c.accT = accT;
-  applyImpulse(a, -jt * tx, -jt * ty, c.px, c.py);
-  applyImpulse(b, jt * tx, jt * ty, c.px, c.py);
-}
-
-function positionalCorrection(a, b, c) {
-  const slop = 0.5;
-  const percent = 0.6;
-  const corr = (Math.max(c.pen - slop, 0) / (a.invMass + b.invMass)) * percent;
-  if (!Number.isFinite(corr) || corr === 0) return;
-  a.x -= c.nx * corr * a.invMass;
-  a.y -= c.ny * corr * a.invMass;
-  b.x += c.nx * corr * b.invMass;
-  b.y += c.ny * corr * b.invMass;
-}
-
-// --- world step ---------------------------------------------------------------
-
-export function stepWorld(world, dt, events) {
-  const bodies = world.bodies;
-  const g = WORLD.gravity * world.gravityScale * (world.gravityFlip ? -1 : 1);
-  for (const b of bodies) {
-    if (b.isStatic || b.dead) continue;
-    if (b.isBalloon) {
-      // Buoyancy: rises gently, capped, with extra air drag.
-      b.vy -= (WORLD.gravity * 1.35 + g * 0.2) * dt * 0.4;
-      b.vx *= 1 - 0.6 * dt;
-      b.vy = Math.max(b.vy, -140);
-    } else {
-      b.vy += g * dt;
+    // Edge-edge crossing fallback: deepest vertices along the min axis.
+    let da = null;
+    let db = null;
+    let bestA = -Infinity;
+    let bestB = Infinity;
+    for (const [x, y] of av) {
+      const d = x * minAxis[0] + y * minAxis[1];
+      if (d > bestA) {
+        bestA = d;
+        da = [x, y];
+      }
     }
-    // Gentle air drag so nothing accelerates forever.
-    b.vx *= 1 - 0.02 * dt;
-    b.vy *= 1 - 0.005 * dt;
-    // Mouse spring pulling the dragged body toward the pointer.
-    if (world.drag && world.drag.body === b) {
-      const d = world.drag;
-      const k = WORLD.dragStiffness;
-      const tx = d.x + d.vx * 0.05;
-      const ty = d.y + d.vy * 0.05;
-      b.vx += (tx - b.x) * k * 60 * dt;
-      b.vy += (ty - b.y) * k * 60 * dt;
-      b.vx *= WORLD.dragDamping ** (dt * 60);
-      b.vy *= WORLD.dragDamping ** (dt * 60);
+    for (const [x, y] of bv) {
+      const d = x * minAxis[0] + y * minAxis[1];
+      if (d < bestB) {
+        bestB = d;
+        db = [x, y];
+      }
     }
+    const mx = (da[0] + db[0]) / 2;
+    const my = (da[1] + db[1]) / 2;
+    out.push(contact(a, b, mx, my, minAxis[0], minAxis[1], minOverlap));
+    return;
   }
-  // Integrate positions.
-  for (const b of bodies) {
-    if (b.isStatic || b.dead) continue;
-    b.x += b.vx * dt;
-    b.y += b.vy * dt;
-    b.angle += b.angVel * dt;
-    b.angVel *= 1 - 0.15 * dt;
+  for (const c of chosen) {
+    out.push(contact(a, b, c.x, c.y, minAxis[0], minAxis[1], Math.max(c.depth, 0.5)));
   }
-  // Broadphase (cheap AABB reject) + narrowphase.
-  const contacts = [];
+}
+
+export function detectContacts(bodies) {
+  const out = [];
   for (let i = 0; i < bodies.length; i++) {
     const a = bodies[i];
     if (a.dead) continue;
@@ -343,48 +365,134 @@ export function stepWorld(world, dt, events) {
       const b = bodies[j];
       if (b.dead) continue;
       if (a.isStatic && b.isStatic) continue;
-      const ra = a.shape === 'circle' ? a.r : Math.max(a.w, a.h) * 0.75;
-      const rb = b.shape === 'circle' ? b.r : Math.max(b.w, b.h) * 0.75;
-      if (Math.abs(a.x - b.x) > ra + rb + 4 || Math.abs(a.y - b.y) > ra + rb + 4) continue;
-      const cs = collide(a, b);
-      if (!cs) continue;
-      for (const c of cs) {
-        // Restitution bias from the approach speed at contact time.
-        const vn0 = (b.vx - a.vx) * c.nx + (b.vy - a.vy) * c.ny;
-        c.bias = vn0 < -60 ? Math.max(a.restitution, b.restitution) * -vn0 : 0;
-        contacts.push({ a, b, c });
-      }
+      // Cheap broadphase: bounding circles.
+      const ra = a.shape === 'circle' ? a.r : Math.hypot(a.w || 0, a.h || 0) / 2 || 40;
+      const rb = b.shape === 'circle' ? b.r : Math.hypot(b.w || 0, b.h || 0) / 2 || 40;
+      const rr = a.shape === 'poly' ? 40 : ra;
+      const rrb = b.shape === 'poly' ? 40 : rb;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      if (dx * dx + dy * dy > (rr + rrb) * (rr + rrb) + 400) continue;
+      if (a.shape === 'circle' && b.shape === 'circle') collideCircleCircle(a, b, out);
+      else if (a.shape === 'circle') collideCirclePoly(a, b, out, true);
+      else if (b.shape === 'circle') collideCirclePoly(b, a, out, false);
+      else collidePolyPoly(a, b, out);
     }
   }
-  for (let it = 0; it < WORLD.velocityIterations; it++) {
-    for (const { a, b, c } of contacts) solveContact(a, b, c, dt);
-  }
-  for (let it = 0; it < WORLD.positionIterations; it++) {
-    for (const { a, b, c } of contacts) positionalCorrection(a, b, c);
-  }
-  // Impact events (particles + sound) + sleep bookkeeping + cleanup.
-  for (const { a, b, c } of contacts) {
-    const rvX = b.vx - a.vx, rvY = b.vy - a.vy;
-    const vn = Math.abs(rvX * c.nx + rvY * c.ny);
-    if (vn > 170 && events) events.push({ type: 'impact', x: c.px, y: c.py, speed: vn, color: b.color });
-  }
-  for (const b of bodies) {
-    if (b.isStatic || b.dead) continue;
-    const speed = Math.hypot(b.vx, b.vy) + Math.abs(b.angVel) * 20;
-    if (speed < WORLD.sleepSpeed) {
-      b.sleepTimer += dt;
-      if (b.sleepTimer > WORLD.sleepTime) {
-        b.dozing = true;
-        b.vx *= 0.9; b.vy *= 0.9; b.angVel *= 0.9;
-      }
-    } else {
-      b.sleepTimer = 0;
-      b.dozing = false;
-    }
-    if (b.y > world.height + 400 || b.x < -600 || b.x > world.width + 600) {
-      b.dead = true;
-      if (events) events.push({ type: 'fell', x: Math.max(0, Math.min(world.width, b.x)), y: world.height - 4 });
-    }
-  }
-  world.bodies = bodies.filter((b) => !b.dead);
+  return out;
 }
+
+// ---------------------------------------------------------------------------
+// Solver
+// ---------------------------------------------------------------------------
+
+function applyImpulse(body, jx, jy, rx, ry) {
+  if (body.isStatic) return;
+  body.vx += jx * body.invMass;
+  body.vy += jy * body.invMass;
+  body.angVel += body.invInertia * (rx * jy - ry * jx);
+}
+
+function prepareContact(c) {
+  const { a, b } = c;
+  c.rAx = c.px - a.x;
+  c.rAy = c.py - a.y;
+  c.rBx = c.px - b.x;
+  c.rBy = c.py - b.y;
+  const rnA = c.rAx * c.ny - c.rAy * c.nx;
+  const rnB = c.rBx * c.ny - c.rBy * c.nx;
+  c.kn = a.invMass + b.invMass + a.invInertia * rnA * rnA + b.invInertia * rnB * rnB;
+  const rtA = c.rAx * c.nx - c.rAy * -c.ny; // r x tangent, tangent = (-ny, nx)
+  const tx = -c.ny;
+  const ty = c.nx;
+  const rtAv = c.rAx * ty - c.rAy * tx;
+  const rtBv = c.rBx * ty - c.rBy * tx;
+  c.kt = a.invMass + b.invMass + a.invInertia * rtAv * rtAv + b.invInertia * rtBv * rtBv;
+  // Restitution bias, captured once at contact time: only when the bodies
+  // approach faster than the threshold, so resting stacks never jitter.
+  const rvx = b.vx + -b.angVel * c.rBy - (a.vx + -a.angVel * c.rAy);
+  const rvy = b.vy + b.angVel * c.rBx - (a.vy + a.angVel * c.rAx);
+  const vn = rvx * c.nx + rvy * c.ny;
+  c.bias = vn < -RESTITUTION_MIN_SPEED ? -c.restitution * vn : 0;
+}
+
+function solveContactVelocity(c) {
+  const { a, b } = c;
+  const tx = -c.ny;
+  const ty = c.nx;
+  // Relative velocity at the contact point.
+  const rvx = b.vx + -b.angVel * c.rBy - (a.vx + -a.angVel * c.rAy);
+  const rvy = b.vy + b.angVel * c.rBx - (a.vy + a.angVel * c.rAx);
+  // Normal impulse, accumulated and never negative.
+  const vn = rvx * c.nx + rvy * c.ny;
+  let dLambda = (c.bias - vn) / (c.kn || 1);
+  const oldN = c.accN;
+  c.accN = Math.max(0, oldN + dLambda);
+  dLambda = c.accN - oldN;
+  applyImpulse(a, -c.nx * dLambda, -c.ny * dLambda, c.rAx, c.rAy);
+  applyImpulse(b, c.nx * dLambda, c.ny * dLambda, c.rBx, c.rBy);
+  // Friction, accumulated and clamped by Coulomb against TOTAL normal impulse.
+  const rvx2 = b.vx + -b.angVel * c.rBy - (a.vx + -a.angVel * c.rAy);
+  const rvy2 = b.vy + b.angVel * c.rBx - (a.vy + a.angVel * c.rAx);
+  const vt = rvx2 * tx + rvy2 * ty;
+  let dLambdaT = -vt / (c.kt || 1);
+  const maxF = c.friction * c.accN;
+  const oldT = c.accT;
+  c.accT = Math.max(-maxF, Math.min(maxF, oldT + dLambdaT));
+  dLambdaT = c.accT - oldT;
+  applyImpulse(a, -tx * dLambdaT, -ty * dLambdaT, c.rAx, c.rAy);
+  applyImpulse(b, tx * dLambdaT, ty * dLambdaT, c.rBx, c.rBy);
+}
+
+function correctPositions(contacts) {
+  // ONE iteration, slop 0.5, percent 0.6 — more over-corrects and feeds energy.
+  for (const c of contacts) {
+    const { a, b } = c;
+    const totalInv = a.invMass + b.invMass;
+    if (totalInv <= 0) continue;
+    const corr = Math.max(c.pen - 0.5, 0) * 0.6 / totalInv;
+    const cx = c.nx * corr;
+    const cy = c.ny * corr;
+    if (!a.isStatic) {
+      a.x -= cx * a.invMass;
+      a.y -= cy * a.invMass;
+    }
+    if (!b.isStatic) {
+      b.x += cx * b.invMass;
+      b.y += cy * b.invMass;
+    }
+  }
+}
+
+// One physics substep. Gravity is applied by the caller through `gravity`
+// (signed px/s^2) so flips and sliders work; balloons add their own lift.
+export function stepPhysics(bodies, dt, gravity) {
+  // Integrate forces.
+  for (const b of bodies) {
+    if (b.dead || b.isStatic) continue;
+    b.vy += gravity * dt;
+    if (b.isBalloon) {
+      b.vy -= 620 * dt;
+      if (b.vy < -140) b.vy = -140;
+    }
+  }
+  const contacts = detectContacts(bodies);
+  for (const c of contacts) prepareContact(c);
+  // Velocity iterations with accumulated impulses.
+  for (let it = 0; it < 10; it++) {
+    for (const c of contacts) solveContactVelocity(c);
+  }
+  // Integrate positions.
+  for (const b of bodies) {
+    if (b.dead || b.isStatic) continue;
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    b.angle += b.angVel * dt;
+    // Gentle angular damping keeps stacks from slowly toppling.
+    b.angVel *= 0.999;
+  }
+  correctPositions(contacts);
+  return contacts;
+}
+
+export { GRAVITY };

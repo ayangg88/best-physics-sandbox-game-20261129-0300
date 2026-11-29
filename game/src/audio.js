@@ -1,49 +1,85 @@
-// Tiny WebAudio blips for impacts — synthesized, no assets, muted until the
-// first user gesture (browsers require it). Safe to skip if audio is denied.
-let ctx = null;
-let enabled = true;
-let lastPlay = 0;
+// Tumbleworks audio — tiny WebAudio synth, no assets. The context is created
+// lazily on the first user gesture (browsers block audio before interaction),
+// so every method guards on `this.ctx` and silently no-ops until then.
 
-export function initAudio() {
-  window.addEventListener('pointerdown', () => {
-    if (!ctx) {
-      try { ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch { ctx = null; }
+export class Sfx {
+  constructor() {
+    this.ctx = null;
+    this.enabled = true;
+  }
+
+  ensure() {
+    if (!this.ctx) {
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) this.ctx = new AC();
+      } catch {
+        this.ctx = null;
+      }
     }
-    if (ctx && ctx.state === 'suspended') ctx.resume();
-  }, { once: false });
-}
+    if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+    return this.ctx;
+  }
 
-export function blip(speed) {
-  if (!ctx || !enabled || ctx.state !== 'running') return;
-  const now = performance.now();
-  if (now - lastPlay < 70) return; // throttle: chaotic scenes would spam
-  lastPlay = now;
-  const vol = Math.max(0.02, Math.min(0.22, speed / 4000));
-  const freq = 180 + Math.min(420, speed * 0.35);
-  const o = ctx.createOscillator();
-  const g = ctx.createGain();
-  o.type = 'sine';
-  o.frequency.setValueAtTime(freq, ctx.currentTime);
-  o.frequency.exponentialRampToValueAtTime(Math.max(60, freq * 0.5), ctx.currentTime + 0.09);
-  g.gain.setValueAtTime(vol, ctx.currentTime);
-  g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.1);
-  o.connect(g).connect(ctx.destination);
-  o.start();
-  o.stop(ctx.currentTime + 0.11);
-}
+  unlock() {
+    this.ensure();
+  }
 
-export function boom() {
-  if (!ctx || !enabled || ctx.state !== 'running') return;
-  const o = ctx.createOscillator();
-  const g = ctx.createGain();
-  o.type = 'sawtooth';
-  o.frequency.setValueAtTime(120, ctx.currentTime);
-  o.frequency.exponentialRampToValueAtTime(32, ctx.currentTime + 0.35);
-  g.gain.setValueAtTime(0.3, ctx.currentTime);
-  g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.4);
-  o.connect(g).connect(ctx.destination);
-  o.start();
-  o.stop(ctx.currentTime + 0.42);
-}
+  _tone(freq, dur, type, gain) {
+    const ctx = this.ensure();
+    if (!ctx || !this.enabled) return;
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(30, freq * 0.5), t + dur);
+    g.gain.setValueAtTime(gain, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    osc.connect(g).connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + dur + 0.02);
+  }
 
-export function setAudioEnabled(v) { enabled = v; }
+  _noise(dur, gain, lowpass) {
+    const ctx = this.ensure();
+    if (!ctx || !this.enabled) return;
+    const t = ctx.currentTime;
+    const len = Math.floor(ctx.sampleRate * dur);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const filt = ctx.createBiquadFilter();
+    filt.type = 'lowpass';
+    filt.frequency.value = lowpass;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(gain, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(filt).connect(g).connect(ctx.destination);
+    src.start(t);
+  }
+
+  click() {
+    this._tone(620, 0.07, 'triangle', 0.08);
+  }
+
+  pop() {
+    this._tone(880, 0.12, 'sine', 0.1);
+  }
+
+  thud(v = 0.5) {
+    this._tone(110, 0.12, 'sine', 0.05 + v * 0.12);
+    this._noise(0.08, 0.03 + v * 0.06, 400);
+  }
+
+  boom() {
+    this._noise(0.7, 0.35, 900);
+    this._tone(55, 0.5, 'sine', 0.3);
+  }
+
+  flip() {
+    this._tone(300, 0.18, 'sine', 0.09);
+  }
+}

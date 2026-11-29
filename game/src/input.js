@@ -1,157 +1,167 @@
-// Tumbleworks input — pointer drag/throw, spawn-on-click, wheel size, keys.
-import { toolById, spawnToolBody, removeBody, explode } from './world.js';
-import { TOOLS } from './config.js';
+// Tumbleworks input — mouse/touch pointer + keyboard.
+// Click spawns the selected tool, Grab drags with a spring and flings on a
+// fast release, Erase removes the body under the cursor, wheel resizes spawns.
+// Pointer velocity is tracked so releases above 240 px/s throw the body.
 
-const TOOLS_KEY = {};
-for (const t of TOOLS) TOOLS_KEY[t.key] = t.id;
+import { SCALE_MIN, SCALE_MAX, FLING_MIN_SPEED, FLING_FACTOR } from './config.js';
 
-export function attachInput(canvas, world, ui) {
-  const state = {
-    pointer: { x: 0, y: 0, down: false },
-    dragBody: null,
-    dragOffset: { x: 0, y: 0 },
-    lastPos: null,
-    spawnSize: 1,
-    ghost: null,
-  };
-
-  function canvasPos(e) {
-    const r = canvas.getBoundingClientRect();
-    return { x: (e.clientX - r.left) * (canvas.width / r.width), y: (e.clientY - r.top) * (canvas.height / r.height) };
+export class Input {
+  constructor(canvas, world, hooks) {
+    this.canvas = canvas;
+    this.world = world;
+    this.hooks = hooks; // { getTool, setTool, onSpawn, onClear, onPause, onFlip, onShake, getScale, setScale }
+    this.pointer = { x: 0, y: 0, inside: false, down: false, vx: 0, vy: 0 };
+    this.scale = 1;
+    this._lastX = 0;
+    this._lastY = 0;
+    this._lastT = 0;
+    this._grabbed = null;
+    this._erasing = false;
+    this._spawnedAtDown = false;
+    this.attach();
   }
 
-  function pickBody(x, y) {
-    // Topmost body whose shape contains the point (circle test, or poly test).
-    for (let i = world.bodies.length - 1; i >= 0; i--) {
-      const b = world.bodies[i];
-      if (b.isStatic || b.dead) continue;
+  toWorld(e) {
+    const r = this.canvas.getBoundingClientRect();
+    return {
+      x: ((e.clientX - r.left) / r.width) * this.canvas.width,
+      y: ((e.clientY - r.top) / r.height) * this.canvas.height,
+    };
+  }
+
+  bodyAt(x, y) {
+    let best = null;
+    let bestD = Infinity;
+    for (const b of this.world.bodies) {
+      if (b.dead || b.isStatic) continue;
+      let d;
       if (b.shape === 'circle') {
-        if (Math.hypot(x - b.x, y - b.y) <= b.r + 6) return b;
+        d = Math.hypot(b.x - x, b.y - y) - b.r;
       } else {
-        const c = Math.cos(-b.angle), s = Math.sin(-b.angle);
+        // Rotate the point into body space and test the AABB.
+        const c = Math.cos(-b.angle);
+        const s = Math.sin(-b.angle);
         const lx = (x - b.x) * c - (y - b.y) * s;
         const ly = (x - b.x) * s + (y - b.y) * c;
-        let inside = true;
-        for (let j = 0; j < b.verts.length; j++) {
-          const p = b.verts[j];
-          const q = b.verts[(j + 1) % b.verts.length];
-          const ex = q.x - p.x, ey = q.y - p.y;
-          if ((lx - p.x) * -ey + (ly - p.y) * ex < -2) { inside = false; break; }
+        const hw = (b.w || 70) / 2;
+        const hh = (b.h || 70) / 2;
+        d = Math.max(Math.abs(lx) - hw, Math.abs(ly) - hh);
+      }
+      if (d < 8 && d < bestD) {
+        bestD = d;
+        best = b;
+      }
+    }
+    return best;
+  }
+
+  attach() {
+    const cv = this.canvas;
+    cv.addEventListener('pointerdown', (e) => {
+      cv.setPointerCapture(e.pointerId);
+      const p = this.toWorld(e);
+      this.pointer.x = p.x;
+      this.pointer.y = p.y;
+      this.pointer.down = true;
+      this.pointer.inside = true;
+      this._lastX = p.x;
+      this._lastY = p.y;
+      this._lastT = performance.now();
+      this._spawnedAtDown = false;
+      const tool = this.hooks.getTool();
+      if (tool === 'grab') {
+        const b = this.bodyAt(p.x, p.y);
+        if (b) {
+          this._grabbed = b;
+          this.world.dragBody = b;
+          this.world.dragTarget = { x: p.x, y: p.y };
+          b.settled = false;
+          b.idleTime = 0;
         }
-        if (inside) return b;
+      } else if (tool === 'erase') {
+        this._erasing = true;
+        const b = this.bodyAt(p.x, p.y);
+        if (b) {
+          this.world.puff(b.x, b.y);
+          this.world.removeBody(b);
+        }
+      } else {
+        this.world.spawn(tool, p.x, p.y, this.scale);
+        this._spawnedAtDown = true;
+        this.hooks.onSpawn?.(tool);
       }
-    }
-    return null;
-  }
+    });
 
-  function onDown(e) {
-    e.preventDefault();
-    const p = canvasPos(e);
-    state.pointer = { ...p, down: true };
-    state.lastPos = { ...p, t: performance.now() };
-    const tool = toolById(ui.state.tool);
-    if (ui.state.tool === 'grab') {
-      const b = pickBody(p.x, p.y);
-      if (b) {
-        state.dragBody = b;
-        state.dragOffset = { x: b.x - p.x, y: b.y - p.y };
-        world.drag = { body: b, x: p.x, y: p.y, vx: 0, vy: 0 };
-        b.dozing = false; b.sleepTimer = 0;
+    cv.addEventListener('pointermove', (e) => {
+      const p = this.toWorld(e);
+      const now = performance.now();
+      const dt = Math.max(1, now - this._lastT) / 1000;
+      this.pointer.vx = (p.x - this._lastX) / dt;
+      this.pointer.vy = (p.y - this._lastY) / dt;
+      this._lastX = p.x;
+      this._lastY = p.y;
+      this._lastT = now;
+      this.pointer.x = p.x;
+      this.pointer.y = p.y;
+      this.pointer.inside = true;
+      if (this._grabbed) {
+        this.world.dragTarget = { x: p.x, y: p.y };
+      } else if (this._erasing) {
+        const b = this.bodyAt(p.x, p.y);
+        if (b) {
+          this.world.puff(b.x, b.y);
+          this.world.removeBody(b);
+        }
       }
-      return;
-    }
-    if (ui.state.tool === 'eraser') {
-      const b = pickBody(p.x, p.y);
-      if (b) removeBody(world, b);
-      return;
-    }
-    // Spawn tools: if the pointer lands on a body, grab it instead of
-    // stacking a new one inside it; otherwise spawn the selected piece.
-    const hit = pickBody(p.x, p.y);
-    if (hit) {
-      state.dragBody = hit;
-      state.dragOffset = { x: hit.x - p.x, y: hit.y - p.y };
-      world.drag = { body: hit, x: p.x, y: p.y, vx: 0, vy: 0 };
-      hit.dozing = false; hit.sleepTimer = 0;
-      return;
-    }
-    if (tool.id === 'bomb') {
-      const b = spawnToolBody(world, 'bomb', p.x, p.y, { size: state.spawnSize });
-      if (b) setTimeout(() => { if (!b.dead) { explode(world, b.x, b.y); b.dead = true; } }, 650);
-      return;
-    }
-    spawnToolBody(world, tool.id, p.x, p.y, { size: state.spawnSize });
-    ui.bump('spawned');
-  }
+    });
 
-  function onMove(e) {
-    const p = canvasPos(e);
-    const now = performance.now();
-    if (state.lastPos) {
-      const dt = Math.max(1, now - state.lastPos.t) / 1000;
-      state.pointer.vx = (p.x - state.lastPos.x) / dt;
-      state.pointer.vy = (p.y - state.lastPos.y) / dt;
-    }
-    state.pointer = { ...p, down: state.pointer.down, vx: state.pointer.vx || 0, vy: state.pointer.vy || 0 };
-    state.lastPos = { ...p, t: now };
-    if (world.drag) {
-      world.drag.x = p.x + state.dragOffset.x * 0;
-      world.drag.y = p.y + state.dragOffset.y * 0;
-      world.drag.vx = state.pointer.vx || 0;
-      world.drag.vy = state.pointer.vy || 0;
-    }
-    // Ghost preview for spawn tools.
-    const tool = toolById(ui.state.tool);
-    if (tool.shape && !world.drag && !state.pointer.down) {
-      state.ghost = {
-        shape: tool.shape, color: tool.color,
-        x: p.x, y: p.y,
-        r: (tool.r || 0) * state.spawnSize,
-        w: (tool.w || 0) * state.spawnSize,
-        h: (tool.h || 0) * state.spawnSize,
-      };
-    } else {
-      state.ghost = null;
-    }
-  }
-
-  function onUp(e) {
-    const p = canvasPos(e);
-    if (world.drag) {
-      const b = world.drag.body;
-      // Fling: hand the body the pointer's velocity (clamped).
-      const pvx = Math.max(-1400, Math.min(1400, world.drag.vx || 0));
-      const pvy = Math.max(-1400, Math.min(1400, world.drag.vy || 0));
-      const speed = Math.hypot(pvx, pvy);
-      if (speed > 240) {
-        b.vx = pvx * 0.9;
-        b.vy = pvy * 0.9;
-        b.angVel += (Math.random() - 0.5) * 6;
-        b.dozing = false; b.sleepTimer = 0;
+    const release = () => {
+      this.pointer.down = false;
+      if (this._grabbed) {
+        const b = this._grabbed;
+        const speed = Math.hypot(this.pointer.vx, this.pointer.vy);
+        if (speed > FLING_MIN_SPEED) {
+          b.vx = this.pointer.vx * FLING_FACTOR;
+          b.vy = this.pointer.vy * FLING_FACTOR;
+          b.settled = false;
+          b.idleTime = 0;
+        }
+        this._grabbed = null;
+        this.world.dragBody = null;
       }
-      world.drag = null;
-    }
-    state.dragBody = null;
-    state.pointer.down = false;
+      this._erasing = false;
+    };
+    cv.addEventListener('pointerup', release);
+    cv.addEventListener('pointercancel', release);
+    cv.addEventListener('pointerleave', () => {
+      this.pointer.inside = false;
+    });
+    cv.addEventListener('pointerenter', () => {
+      this.pointer.inside = true;
+    });
+
+    cv.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const dir = e.deltaY > 0 ? -1 : 1;
+      this.scale = Math.max(SCALE_MIN, Math.min(SCALE_MAX, this.scale + dir * 0.1));
+      this.hooks.setScale?.(this.scale);
+    }, { passive: false });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+      const k = e.key.toLowerCase();
+      const toolKeys = { 1: 'ball', 2: 'superball', 3: 'crate', 4: 'plank', 5: 'wedge', 6: 'wrecker', 7: 'balloon', 8: 'bomb', 9: 'grab', 0: 'erase' };
+      if (toolKeys[e.key]) {
+        this.hooks.setTool(toolKeys[e.key]);
+        e.preventDefault();
+      } else if (k === ' ') {
+        this.hooks.onPause?.();
+        e.preventDefault();
+      } else if (k === 'c') {
+        this.hooks.onClear?.();
+      } else if (k === 'g') {
+        this.hooks.onFlip?.();
+      }
+    });
   }
-
-  canvas.addEventListener('pointerdown', onDown);
-  window.addEventListener('pointermove', onMove);
-  window.addEventListener('pointerup', onUp);
-  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
-  canvas.addEventListener('wheel', (e) => {
-    e.preventDefault();
-    state.spawnSize = Math.max(0.5, Math.min(2.2, state.spawnSize + (e.deltaY < 0 ? 0.15 : -0.15)));
-    ui.showSize(state.spawnSize);
-  }, { passive: false });
-
-  window.addEventListener('keydown', (e) => {
-    const tool = TOOLS_KEY[e.key];
-    if (tool) { ui.setTool(tool); return; }
-    if (e.key === ' ') { e.preventDefault(); ui.togglePause(); }
-    if (e.key === 'c' || e.key === 'C') ui.clear();
-    if (e.key === 'g' || e.key === 'G') ui.flipGravity();
-  });
-
-  return state;
 }
